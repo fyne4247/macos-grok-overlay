@@ -12,6 +12,7 @@ WEBSITE = "https://grok.com?referrer=macos-grok-overlay"
 LOGO_WHITE_PATH = "logo/logo_white.png"
 LOGO_BLACK_PATH = "logo/logo_black.png"
 FRAME_SAVE_NAME = "GrokWindowFrame"
+ALWAYS_ON_TOP_DEFAULTS_KEY = "GrokOverlayAlwaysOnTop"
 APP_TITLE = "Grok"
 PERMISSION_CHECK_EXIT = 1
 CORNER_RADIUS = 15.0

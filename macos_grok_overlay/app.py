@@ -1,6 +1,7 @@
 # Python libraries
 import os
 import sys
+import time
 
 # Apple libraries
 import objc
@@ -9,17 +10,25 @@ from WebKit import *
 from Quartz import *
 from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
 from Foundation import (
+    NSData,
     NSDate,
     NSDownloadsDirectory,
+    NSMutableURLRequest,
     NSObject,
+    NSOperationQueue,
+    NSUserDefaults,
     NSSearchPathForDirectoriesInDomains,
+    NSTimer,
     NSUserDomainMask,
     NSURL,
     NSURLRequest,
+    NSURLRequestReloadIgnoringLocalCacheData,
+    NSURLSession,
 )
 
 # Local libraries
 from .constants import (
+    ALWAYS_ON_TOP_DEFAULTS_KEY,
     APP_TITLE,
     CORNER_RADIUS,
     DRAG_AREA_HEIGHT,
@@ -38,13 +47,32 @@ from .listener import (
     load_custom_launcher_trigger,
     set_custom_launcher_trigger,
 )
+from .usage import (
+    CREDITS_URL,
+    USAGE_POLL_SECONDS,
+    classify_usage_response,
+    cookie_header,
+    load_grok_access_token,
+    menu_bar_title,
+    reset_menu_title,
+    usage_menu_title,
+)
 from .web_policy import (
+    always_on_top_enabled,
     is_grok_origin,
     is_internal_navigation,
     macos_major_version,
     safari_user_agent,
     unique_download_path,
 )
+
+
+def read_always_on_top():
+    defaults = NSUserDefaults.standardUserDefaults()
+    stored = defaults.objectForKey_(ALWAYS_ON_TOP_DEFAULTS_KEY)
+    if stored is None:
+        return always_on_top_enabled(None)
+    return always_on_top_enabled(bool(defaults.boolForKey_(ALWAYS_ON_TOP_DEFAULTS_KEY)))
 
 
 def _url_is_internal(url):
@@ -93,49 +121,19 @@ class DragArea(NSView):
     def initWithFrame_(self, frame):
         objc.super(DragArea, self).initWithFrame_(frame)
         self.setWantsLayer_(True)
-        self._install_direct_touch_drag()
         return self
 
-    # AppKit gives the resize rim priority, then moves a borderless window
-    # from this view. A mouseDown_ that always calls performWindowDrag
-    # steals the top-edge resize.
+    # macOS 27's NSView default is YES, so the system starts its own window
+    # drag. That drag fights performWindowDragWithEvent_ and the window
+    # stutters. Keep the system path off and follow the pointer directly.
     def mouseDownCanMoveWindow(self):
-        return True
+        return False
 
-    def _install_direct_touch_drag(self):
-        # macOS 27 delivers Sidecar and touch-screen drags to gesture
-        # recognizers. Direct touches only, so the mouse path above is
-        # left alone.
-        mask = globals().get("NSTouchTypeMaskDirect")
-        recognizer_class = globals().get("NSPanGestureRecognizer")
-        if mask is None or recognizer_class is None:
-            return
-        try:
-            pan = recognizer_class.alloc().initWithTarget_action_(self, "handleDirectTouchPan:")
-            pan.setAllowedTouchTypes_(mask)
-            pan.setDelaysPrimaryMouseButtonEvents_(False)
-            self.addGestureRecognizer_(pan)
-        except Exception as exc:
-            print(f"Direct touch drag is unavailable: {exc}", flush=True)
-
-    def handleDirectTouchPan_(self, recognizer):
+    def mouseDown_(self, event):
         window = self.window()
-        if window is None:
-            return
-        state = recognizer.state()
-        if state == NSGestureRecognizerStateBegan:
-            recognizer.setTranslation_inView_(NSMakePoint(0, 0), self)
-            return
-        if state != NSGestureRecognizerStateChanged:
-            return
-        translation = recognizer.translationInView_(self)
-        origin = window.frame().origin
-        window.setFrameOrigin_(NSMakePoint(
-            origin.x + translation.x,
-            origin.y + translation.y,
-        ))
-        recognizer.setTranslation_inView_(NSMakePoint(0, 0), self)
-    
+        if window is not None:
+            window.performWindowDragWithEvent_(event)
+
     # Used to update top-bar background to (roughly) match app color.
     def setBackgroundColor_(self, color):
         self.layer().setBackgroundColor_(color.CGColor())
@@ -155,7 +153,7 @@ class AppDelegate(NSObject):
             NSBackingStoreBuffered,
             False
         )
-        self.window.setLevel_(NSFloatingWindowLevel)
+        self._always_on_top = read_always_on_top()
         self.restoreWindowBehavior_(None)
         # Save the last position and size
         self.window.setFrameAutosaveName_(FRAME_SAVE_NAME)
@@ -227,7 +225,9 @@ class AppDelegate(NSObject):
         user_script = WKUserScript.alloc().initWithSource_injectionTime_forMainFrameOnly_(script, WKUserScriptInjectionTimeAtDocumentEnd, True)
         user_content_controller.addUserScript_(user_script)
         # Create status bar item with logo
-        self.status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSSquareStatusItemLength)
+        # Variable length so the weekly usage percent can sit beside the logo.
+        self.status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
+        self._usage_fetched_at = 0.0
         script_dir = os.path.dirname(os.path.abspath(__file__))
         logo_white_path = os.path.join(script_dir, LOGO_WHITE_PATH)
         self.logo_white = NSImage.alloc().initWithContentsOfFile_(logo_white_path)
@@ -237,6 +237,10 @@ class AppDelegate(NSObject):
         self.logo_black.setSize_(NSSize(18, 18))
         # Set the initial logo image based on the current appearance
         self.updateStatusItemImage()
+        status_button = self.status_item.button()
+        if status_button is not None:
+            status_button.setImagePosition_(NSImageLeft)
+            status_button.setTitle_("")
         # Observe system appearance changes
         self.status_item.button().addObserver_forKeyPath_options_context_(
             self, "effectiveAppearance", NSKeyValueObservingOptionNew, STATUS_ITEM_CONTEXT
@@ -250,9 +254,22 @@ class AppDelegate(NSObject):
         hide_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Hide "+APP_TITLE, "hideWindow:", "h")
         hide_item.setTarget_(self)
         menu.addItem_(hide_item)
+        self.always_on_top_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "Always on Top", "toggleAlwaysOnTop:", ""
+        )
+        self.always_on_top_item.setTarget_(self)
+        menu.addItem_(self.always_on_top_item)
+        self.updateAlwaysOnTopItem()
         home_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Home", "goToWebsite:", "g")
         home_item.setTarget_(self)
         menu.addItem_(home_item)
+        self.usage_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Usage", "", "")
+        self.usage_item.setEnabled_(False)
+        menu.addItem_(self.usage_item)
+        self.usage_reset_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Resets", "", "")
+        self.usage_reset_item.setEnabled_(False)
+        self.usage_reset_item.setHidden_(True)
+        menu.addItem_(self.usage_reset_item)
         clear_data_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Clear Web Cache", "clearWebViewData:", "")
         clear_data_item.setTarget_(self)
         menu.addItem_(clear_data_item)
@@ -327,6 +344,9 @@ class AppDelegate(NSObject):
         load_custom_launcher_trigger(self)
         # Set the delegate of the window to this parent application.
         self.window.setDelegate_(self)
+        self.usage_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            USAGE_POLL_SECONDS, self, "refreshUsage:", None, True
+        )
         # Make sure this window is shown and focused.
         self.showWindow_(None)
 
@@ -429,7 +449,32 @@ class AppDelegate(NSObject):
             #     self.window.firstResponder().undo_(None)
 
     def restoreWindowBehavior_(self, notification):
-        self.window.setCollectionBehavior_(overlay_collection_behavior())
+        # Wake and display changes clear collection behavior. Put back the
+        # set that matches the menu toggle, not always the floating one.
+        self.applyAlwaysOnTop()
+
+    def applyAlwaysOnTop(self):
+        if self._always_on_top:
+            self.window.setLevel_(NSFloatingWindowLevel)
+            self.window.setCollectionBehavior_(overlay_collection_behavior())
+            return
+        self.window.setLevel_(NSNormalWindowLevel)
+        self.window.setCollectionBehavior_(NSWindowCollectionBehaviorDefault)
+
+    def updateAlwaysOnTopItem(self):
+        item = getattr(self, "always_on_top_item", None)
+        if item is None:
+            return
+        state = NSControlStateValueOn if self._always_on_top else NSControlStateValueOff
+        item.setState_(state)
+
+    def toggleAlwaysOnTop_(self, sender):
+        self._always_on_top = not self._always_on_top
+        NSUserDefaults.standardUserDefaults().setBool_forKey_(
+            self._always_on_top, ALWAYS_ON_TOP_DEFAULTS_KEY
+        )
+        self.applyAlwaysOnTop()
+        self.updateAlwaysOnTopItem()
 
     # Handler for when the window resizes (adjusts the drag area).
     def windowDidResize_(self, notification):
@@ -466,6 +511,149 @@ class AppDelegate(NSObject):
             decisionHandler(WKNavigationActionPolicyAllow)
             return
         decisionHandler(WKNavigationActionPolicyAllow)
+
+    def webView_didFinishNavigation_(self, webview, navigation):
+        self.refreshUsage_(None)
+
+    def refreshUsage_(self, sender):
+        """Ask grok.com for the weekly usage percent on the signed-in account."""
+        webview = getattr(self, "webview", None)
+        if webview is None or getattr(self, "_usage_in_flight", False):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_usage_fetched_at", 0.0) < 10:
+            return
+        self._usage_in_flight = True
+        self._usage_fetched_at = now
+        try:
+            store = webview.configuration().websiteDataStore().httpCookieStore()
+            store.getAllCookies_(self._usageCookies_)
+        except Exception as exc:
+            self._usage_in_flight = False
+            self._usage_fetched_at = 0.0
+            print(f"Could not read the grok.com session: {exc}", flush=True)
+
+    def _usageCookies_(self, cookies):
+        pairs = []
+        try:
+            for cookie in cookies or []:
+                pairs.append((
+                    str(cookie.name() or ""),
+                    str(cookie.value() or ""),
+                    str(cookie.domain() or ""),
+                ))
+        except Exception as exc:
+            print(f"Could not read grok.com cookies: {exc}", flush=True)
+            pairs = []
+        header = cookie_header(pairs)
+        if header:
+            self._requestUsage_authorization_triedBearer_(header, None, False)
+            return
+        token = load_grok_access_token()
+        if token:
+            self._requestUsage_authorization_triedBearer_("", "Bearer " + token, True)
+            return
+        self._usage_in_flight = False
+        self._showUsage_reading_status_nbytesOnMain_("signed_out", None, 0, 0)
+
+    def _requestUsage_authorization_triedBearer_(self, cookie_value, authorization, tried_bearer):
+        request = NSMutableURLRequest.requestWithURL_cachePolicy_timeoutInterval_(
+            NSURL.URLWithString_(CREDITS_URL),
+            NSURLRequestReloadIgnoringLocalCacheData,
+            15.0,
+        )
+        request.setHTTPMethod_("POST")
+        body = b"\x00\x00\x00\x00\x00"
+        request.setHTTPBody_(NSData.dataWithBytes_length_(body, len(body)))
+        request.setValue_forHTTPHeaderField_("application/grpc-web+proto", "Content-Type")
+        request.setValue_forHTTPHeaderField_("application/grpc-web+proto", "Accept")
+        request.setValue_forHTTPHeaderField_("1", "x-grpc-web")
+        request.setValue_forHTTPHeaderField_("https://grok.com", "Origin")
+        request.setValue_forHTTPHeaderField_("https://grok.com/?_s=usage", "Referer")
+        request.setValue_forHTTPHeaderField_("macos-grok-overlay", "User-Agent")
+        if cookie_value:
+            request.setValue_forHTTPHeaderField_(cookie_value, "Cookie")
+        if authorization:
+            request.setValue_forHTTPHeaderField_(authorization, "Authorization")
+
+        def finished(data, response, error):
+            self._usageFinished_response_error_triedBearer_(
+                data, response, error, bool(tried_bearer)
+            )
+
+        try:
+            task = NSURLSession.sharedSession().dataTaskWithRequest_completionHandler_(request, finished)
+            task.resume()
+        except Exception as exc:
+            self._usage_in_flight = False
+            print(f"Could not ask grok.com for usage: {exc}", flush=True)
+
+    def _usageFinished_response_error_triedBearer_(self, data, response, error, tried_bearer):
+        status = 0
+        header_status = None
+        raw = b""
+        if response is not None and response.respondsToSelector_("statusCode"):
+            try:
+                status = int(response.statusCode())
+            except Exception:
+                status = 0
+        if response is not None and response.respondsToSelector_("allHeaderFields"):
+            try:
+                for key, value in response.allHeaderFields().items():
+                    if str(key).lower() == "grpc-status":
+                        header_status = str(value)
+                        break
+            except Exception:
+                header_status = None
+        if data is not None:
+            try:
+                raw = bytes(data)
+            except Exception:
+                raw = b""
+        kind, reading = classify_usage_response(status, header_status, raw)
+        if kind != "reading" and not tried_bearer:
+            token = load_grok_access_token()
+            if token:
+                self._requestUsage_authorization_triedBearer_("", "Bearer " + token, True)
+                return
+        if error is not None and status == 0 and not getattr(self, "_usage_error_logged", False):
+            self._usage_error_logged = True
+            print(f"Could not reach grok.com usage: {error.localizedDescription()}", flush=True)
+        self._usage_in_flight = False
+        self._showUsage_reading_status_nbytesOnMain_(kind, reading, status, len(raw))
+
+    def _showUsage_reading_status_nbytesOnMain_(self, kind, reading, status, nbytes):
+        def apply():
+            self._showUsage_reading_status_nbytes_(kind, reading, status, nbytes)
+        NSOperationQueue.mainQueue().addOperationWithBlock_(apply)
+
+    def _showUsage_reading_status_nbytes_(self, kind, reading, status, nbytes):
+        button = self.status_item.button() if getattr(self, "status_item", None) is not None else None
+        if kind == "keep" or button is None:
+            if kind == "keep" and not getattr(self, "_usage_empty_logged", False):
+                self._usage_empty_logged = True
+                print(f"Usage reply had no percent (HTTP {status}, {nbytes} bytes).", flush=True)
+            return
+        if kind == "signed_out":
+            button.setTitle_("")
+            self.usage_item.setTitle_("Usage: sign in on grok.com")
+            self.usage_reset_item.setHidden_(True)
+            if not getattr(self, "_usage_signed_out_logged", False):
+                self._usage_signed_out_logged = True
+                print("Usage: sign in on grok.com to show the weekly percent.", flush=True)
+            return
+        title = menu_bar_title(reading.percent)
+        if title != getattr(self, "_usage_title", None):
+            self._usage_title = title
+            print(f"Weekly usage:{title}", flush=True)
+        button.setTitle_(title)
+        self.usage_item.setTitle_(usage_menu_title(reading))
+        reset = reset_menu_title(reading)
+        if reset:
+            self.usage_reset_item.setTitle_(reset)
+            self.usage_reset_item.setHidden_(False)
+        else:
+            self.usage_reset_item.setHidden_(True)
 
     def webView_createWebViewWithConfiguration_forNavigationAction_windowFeatures_(self, webview, configuration, action, features):
         request = action.request() if action is not None else None

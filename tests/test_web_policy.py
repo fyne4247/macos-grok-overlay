@@ -3,6 +3,7 @@ import tempfile
 import unittest
 
 from macos_grok_overlay.web_policy import (
+    always_on_top_enabled,
     is_grok_origin,
     is_internal_navigation,
     macos_major_version,
@@ -20,6 +21,11 @@ class WebPolicyTests(unittest.TestCase):
 
     def test_safari_user_agent_fills_a_minor_version(self):
         self.assertIn("Version/26.0 ", safari_user_agent("26"))
+
+    def test_always_on_top_stays_on_until_the_user_turns_it_off(self):
+        self.assertTrue(always_on_top_enabled(None))
+        self.assertTrue(always_on_top_enabled(True))
+        self.assertFalse(always_on_top_enabled(False))
 
     def test_major_version(self):
         self.assertEqual(27, macos_major_version("27.2.1"))

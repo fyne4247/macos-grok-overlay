@@ -67,6 +67,13 @@ def is_grok_origin(host):
     return host == "grok.com" or host.endswith(".grok.com")
 
 
+def always_on_top_enabled(stored):
+    """Missing preference stays on. That is how the overlay has always behaved."""
+    if stored is None:
+        return True
+    return bool(stored)
+
+
 def unique_download_path(directory, filename):
     """Pick a path in `directory` that does not overwrite an existing file."""
     name = os.path.basename(str(filename or "")) or "download"
