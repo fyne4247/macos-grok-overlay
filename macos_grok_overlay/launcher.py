@@ -14,6 +14,7 @@ from ApplicationServices import AXIsProcessTrustedWithOptions, kAXTrustedCheckOp
 # Local libraries
 from .constants import APP_TITLE
 from .health_checks import reset_crash_counter
+from .launch_agent import load_launch_agent, unload_launch_agent
 
 
 # Get the executable path.
@@ -47,14 +48,13 @@ def install_startup():
     plist_path = launch_agents_dir / f"com.{username}.macos{APP_TITLE.lower()}overlay.plist"
     with open(plist_path, "wb") as f:
         plistlib.dump(plist, f)
-    result = os.system(f"launchctl load {plist_path}")
-    if result != 0:
-        print(f"Failed to load Launch Agent with exit code {result}")
+    loaded, detail = load_launch_agent(plist_path)
+    if not loaded:
+        print(f"Failed to load Launch Agent. {detail}")
         return False
-    else:
-        print(f"Installed as startup app. Launch Agent created at {plist_path}.")
-        print(f"To disable, run: macos-{APP_TITLE.lower()}-overlay --uninstall-startup")
-        return True
+    print(f"Installed as startup app. Launch Agent created at {plist_path}.")
+    print(f"To disable, run: macos-{APP_TITLE.lower()}-overlay --uninstall-startup")
+    return True
 
 # Uninstall the app from running at login.
 def uninstall_startup():
@@ -62,11 +62,10 @@ def uninstall_startup():
     launch_agents_dir = Path.home() / "Library" / "LaunchAgents"
     plist_path = launch_agents_dir / f"com.{username}.macos{APP_TITLE.lower()}overlay.plist"
     if plist_path.exists():
-        try:
-            os.system(f"launchctl unload {plist_path}")
-            print(f"Uninstalled Launch Agent.")
-        except Exception as e:
-            print(f"Failed to uninstall launch agent. Encountered exception when running `launchctl unload {plist_path}`.\n{e}\n")
+        if unload_launch_agent(plist_path):
+            print("Uninstalled Launch Agent.")
+        else:
+            print(f"Failed to unload Launch Agent at {plist_path}. Removing the plist anyway.")
         print(f"Removed {plist_path}.")
         os.remove(plist_path)
         return True

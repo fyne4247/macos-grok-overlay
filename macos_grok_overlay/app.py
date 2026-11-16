@@ -8,7 +8,15 @@ from AppKit import *
 from WebKit import *
 from Quartz import *
 from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
-from Foundation import NSObject, NSURL, NSURLRequest, NSDate
+from Foundation import (
+    NSDate,
+    NSDownloadsDirectory,
+    NSObject,
+    NSSearchPathForDirectoriesInDomains,
+    NSUserDomainMask,
+    NSURL,
+    NSURLRequest,
+)
 
 # Local libraries
 from .constants import (
@@ -20,7 +28,6 @@ from .constants import (
     FRAME_SAVE_NAME,
     STATUS_ITEM_CONTEXT,
     WEBSITE,
-    LAUNCHER_TRIGGER,
 )
 from .launcher import (
     install_startup,
@@ -31,6 +38,43 @@ from .listener import (
     load_custom_launcher_trigger,
     set_custom_launcher_trigger,
 )
+from .web_policy import (
+    is_grok_origin,
+    is_internal_navigation,
+    macos_major_version,
+    safari_user_agent,
+    unique_download_path,
+)
+
+
+def _url_is_internal(url):
+    if url is None:
+        return False
+    try:
+        host = url.host()
+        path = url.path()
+    except Exception:
+        return False
+    return is_internal_navigation(str(host or ""), str(path or ""))
+
+
+def overlay_collection_behavior():
+    """Spaces and fullscreen flags for a floating overlay.
+
+    The same set is applied again after wake and display changes. macOS
+    drops collection behavior across those events, which leaves the window
+    on one Space. Full Screen Auxiliary is what lets it draw over a
+    full-screen app. CanJoinAllApplications is the macOS 13+ overlay flag.
+    """
+    behavior = (
+        NSWindowCollectionBehaviorCanJoinAllSpaces
+        | NSWindowCollectionBehaviorStationary
+        | NSWindowCollectionBehaviorFullScreenAuxiliary
+        | NSWindowCollectionBehaviorFullScreenDisallowsTiling
+    )
+    if macos_major_version() >= 13:
+        behavior |= globals().get("NSWindowCollectionBehaviorCanJoinAllApplications", 0)
+    return behavior
 
 
 # Custom window (contains entire application).
@@ -49,15 +93,52 @@ class DragArea(NSView):
     def initWithFrame_(self, frame):
         objc.super(DragArea, self).initWithFrame_(frame)
         self.setWantsLayer_(True)
+        self._install_direct_touch_drag()
         return self
+
+    # AppKit gives the resize rim priority, then moves a borderless window
+    # from this view. A mouseDown_ that always calls performWindowDrag
+    # steals the top-edge resize.
+    def mouseDownCanMoveWindow(self):
+        return True
+
+    def _install_direct_touch_drag(self):
+        # macOS 27 delivers Sidecar and touch-screen drags to gesture
+        # recognizers. Direct touches only, so the mouse path above is
+        # left alone.
+        mask = globals().get("NSTouchTypeMaskDirect")
+        recognizer_class = globals().get("NSPanGestureRecognizer")
+        if mask is None or recognizer_class is None:
+            return
+        try:
+            pan = recognizer_class.alloc().initWithTarget_action_(self, "handleDirectTouchPan:")
+            pan.setAllowedTouchTypes_(mask)
+            pan.setDelaysPrimaryMouseButtonEvents_(False)
+            self.addGestureRecognizer_(pan)
+        except Exception as exc:
+            print(f"Direct touch drag is unavailable: {exc}", flush=True)
+
+    def handleDirectTouchPan_(self, recognizer):
+        window = self.window()
+        if window is None:
+            return
+        state = recognizer.state()
+        if state == NSGestureRecognizerStateBegan:
+            recognizer.setTranslation_inView_(NSMakePoint(0, 0), self)
+            return
+        if state != NSGestureRecognizerStateChanged:
+            return
+        translation = recognizer.translationInView_(self)
+        origin = window.frame().origin
+        window.setFrameOrigin_(NSMakePoint(
+            origin.x + translation.x,
+            origin.y + translation.y,
+        ))
+        recognizer.setTranslation_inView_(NSMakePoint(0, 0), self)
     
     # Used to update top-bar background to (roughly) match app color.
     def setBackgroundColor_(self, color):
         self.layer().setBackgroundColor_(color.CGColor())
-
-    # Used to capture the click-and-drag event.
-    def mouseDown_(self, event):
-        self.window().performWindowDragWithEvent_(event)
 
 
 # The main delegate for running the overlay app.
@@ -75,25 +156,29 @@ class AppDelegate(NSObject):
             False
         )
         self.window.setLevel_(NSFloatingWindowLevel)
-        self.window.setCollectionBehavior_(
-            NSWindowCollectionBehaviorCanJoinAllSpaces
-            | NSWindowCollectionBehaviorStationary
-        )
+        self.restoreWindowBehavior_(None)
         # Save the last position and size
         self.window.setFrameAutosaveName_(FRAME_SAVE_NAME)
         # Create the webview for the main application.
         config = WKWebViewConfiguration.alloc().init()
         config.preferences().setJavaScriptCanOpenWindowsAutomatically_(True)
-        config.preferences().setValue_forKey_(True, "mediaDevicesEnabled")
+        # Private preference from before the media-capture delegate existed.
+        # A missing key must not prevent the overlay from launching.
+        try:
+            config.preferences().setValue_forKey_(True, "mediaDevicesEnabled")
+        except Exception as exc:
+            print(f"Could not set the legacy media-devices preference: {exc}", flush=True)
         # Initialize the WebView with a frame
         self.webview = WKWebView.alloc().initWithFrame_configuration_(
             ((0, 0), (800, 600)),  # Frame: origin (0,0), size (800x600)
             config
         )
+        self.webview.setUIDelegate_(self)
+        self.webview.setNavigationDelegate_(self)
         self.webview.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)  # Resizes with window
-        # Set a custom user agent
-        safari_user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
-        self.webview.setCustomUserAgent_(safari_user_agent)
+        # Match the Safari version to the running macOS release. A Safari 17
+        # token is rejected or served a reduced page on current grok.com.
+        self.webview.setCustomUserAgent_(safari_user_agent())
         # Make window transparent so that the corners can be rounded
         self.window.setOpaque_(False)
         self.window.setBackgroundColor_(NSColor.clearColor())
@@ -206,10 +291,12 @@ class AppDelegate(NSObject):
         NSNotificationCenter.defaultCenter().addObserver_selector_name_object_(
             self, 'windowDidResize:', NSWindowDidResizeNotification, self.window
         )
-        # Add local mouse event monitor for left mouse down
-        self.local_mouse_monitor = NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
-            NSEventMaskLeftMouseDown,  # Monitor left mouse-down events
-            self.handleLocalMouseEvent  # Handler method
+        # Sleep and display changes drop the Spaces behavior set at launch.
+        NSNotificationCenter.defaultCenter().addObserver_selector_name_object_(
+            self, 'restoreWindowBehavior:', NSApplicationDidChangeScreenParametersNotification, None
+        )
+        NSWorkspace.sharedWorkspace().notificationCenter().addObserver_selector_name_object_(
+            self, 'restoreWindowBehavior:', NSWorkspaceDidWakeNotification, None
         )
         # Create the event tap for key-down events
         tap = CGEventTapCreate(
@@ -220,6 +307,7 @@ class AppDelegate(NSObject):
             global_show_hide_listener(self), # Your callback function
             None # Optional user info (refcon)
         )
+        self.event_tap = tap
         if tap:
             # Integrate the tap into the run loop
             source = CFMachPortCreateRunLoopSource(None, tap, 0)
@@ -227,7 +315,14 @@ class AppDelegate(NSObject):
             CGEventTapEnable(tap, True)
             # CFRunLoopRun() # Start the run loop (causes HANG as of Tahoe)
         else:
-            print("Failed to create event tap. Check Accessibility permissions.")
+            print("Failed to create event tap.")
+            print("Grant Accessibility access for this app. If System Settings also lists it under Input Monitoring, allow that too.")
+            request_listen = globals().get("CGRequestListenEventAccess")
+            if request_listen is not None:
+                try:
+                    request_listen()
+                except Exception as exc:
+                    print(f"Could not request Input Monitoring access: {exc}", flush=True)
         # Load the custom launch trigger if the user set it.
         load_custom_launcher_trigger(self)
         # Set the delegate of the window to this parent application.
@@ -237,8 +332,13 @@ class AppDelegate(NSObject):
 
     # Logic to show the overlay, make it the key window, and focus on the typing area.
     def showWindow_(self, sender):
+        # hide_ leaves the process hidden. Unhide before ordering the window
+        # forward. activateIgnoringOtherApps: is the call that still takes
+        # focus from the front app; NSApp.activate does not promise that.
+        NSApp.unhide_(None)
         self.window.makeKeyAndOrderFront_(None)
         NSApp.activateIgnoringOtherApps_(True)
+        self.window.orderFrontRegardless()
         # Execute the JavaScript to focus the textarea in the WKWebView
         self.webview.evaluateJavaScript_completionHandler_(
             "[...document.querySelectorAll('textarea')].sort((a,b)=>a.contains(b)?-1:b.contains(a)?1:0).pop()?.focus();",
@@ -328,22 +428,8 @@ class AppDelegate(NSObject):
             # elif key == 'z':
             #     self.window.firstResponder().undo_(None)
 
-    # Handler for capturing a click-and-drag event when not already the key window.
-    @objc.python_method
-    def handleLocalMouseEvent(self, event):
-        if event.window() == self.window:
-            # Get the click location in window coordinates
-            click_location = event.locationInWindow()
-            # Use hitTest_ to determine which view receives the click
-            hit_view = self.window.contentView().hitTest_(click_location)
-            # Check if the hit view is the drag area
-            if hit_view == self.drag_area:
-                # Bring the window to the front and make it key
-                self.showWindow_(None)
-                # Initiate window dragging with the event
-                self.window.performWindowDragWithEvent_(event)
-                return None  # Consume the event
-        return event  # Pass unhandled events along
+    def restoreWindowBehavior_(self, notification):
+        self.window.setCollectionBehavior_(overlay_collection_behavior())
 
     # Handler for when the window resizes (adjusts the drag area).
     def windowDidResize_(self, notification):
@@ -351,6 +437,100 @@ class AppDelegate(NSObject):
         w, h = bounds.size.width, bounds.size.height
         self.drag_area.setFrame_(NSMakeRect(0, h - DRAG_AREA_HEIGHT, w, DRAG_AREA_HEIGHT))
         self.webview.setFrame_(NSMakeRect(0, 0, w, h - DRAG_AREA_HEIGHT))
+
+    def webView_decidePolicyForNavigationAction_decisionHandler_(self, webview, action, decisionHandler):
+        try:
+            download = False
+            if action.respondsToSelector_("shouldPerformDownload"):
+                download = bool(action.shouldPerformDownload())
+            if download:
+                decisionHandler(WKNavigationActionPolicyDownload)
+                return
+            request = action.request()
+            url = request.URL() if request is not None else None
+            internal = _url_is_internal(url)
+            if action.targetFrame() is None:
+                if internal and request is not None:
+                    webview.loadRequest_(request)
+                elif url is not None:
+                    NSWorkspace.sharedWorkspace().openURL_(url)
+                decisionHandler(WKNavigationActionPolicyCancel)
+                return
+            if action.navigationType() == WKNavigationTypeLinkActivated and not internal:
+                if url is not None:
+                    NSWorkspace.sharedWorkspace().openURL_(url)
+                decisionHandler(WKNavigationActionPolicyCancel)
+                return
+        except Exception as exc:
+            print(f"Navigation policy failed: {exc}", flush=True)
+            decisionHandler(WKNavigationActionPolicyAllow)
+            return
+        decisionHandler(WKNavigationActionPolicyAllow)
+
+    def webView_createWebViewWithConfiguration_forNavigationAction_windowFeatures_(self, webview, configuration, action, features):
+        request = action.request() if action is not None else None
+        url = request.URL() if request is not None else None
+        if _url_is_internal(url) and request is not None:
+            webview.loadRequest_(request)
+        elif url is not None:
+            NSWorkspace.sharedWorkspace().openURL_(url)
+        return None
+
+    def webView_navigationAction_didBecomeDownload_(self, webview, action, download):
+        download.setDelegate_(self)
+        self._active_download = download
+
+    def webView_navigationResponse_didBecomeDownload_(self, webview, response, download):
+        download.setDelegate_(self)
+        self._active_download = download
+
+    def download_decideDestinationUsingResponse_suggestedFilename_completionHandler_(self, download, response, filename, completionHandler):
+        try:
+            directories = NSSearchPathForDirectoriesInDomains(
+                NSDownloadsDirectory, NSUserDomainMask, True
+            )
+            directory = directories[0] if directories else os.path.expanduser("~/Downloads")
+            path = unique_download_path(directory, filename)
+            completionHandler(NSURL.fileURLWithPath_(path))
+        except Exception as exc:
+            print(f"Could not choose a download destination: {exc}", flush=True)
+            completionHandler(None)
+
+    def download_didFailWithError_(self, download, error):
+        print(f"Download failed: {error}", flush=True)
+
+    def webView_requestMediaCapturePermissionForOrigin_initiatedByFrame_type_decisionHandler_(self, webview, origin, frame, captureType, decisionHandler):
+        decision = WKPermissionDecisionDeny
+        try:
+            host = origin.host() if origin is not None else ""
+            if is_grok_origin(str(host or "")):
+                decision = WKPermissionDecisionGrant
+        except Exception as exc:
+            print(f"Media capture permission check failed: {exc}", flush=True)
+        decisionHandler(decision)
+
+    def webView_runOpenPanelWithParameters_initiatedByFrame_completionHandler_(self, webview, parameters, frame, completionHandler):
+        # Setting a UI delegate without this method makes WebKit cancel
+        # every file picker. grok.com uses that picker for attachments.
+        try:
+            panel = NSOpenPanel.openPanel()
+            panel.setCanChooseFiles_(True)
+            allows_directories = False
+            allows_multiple = False
+            if parameters is not None:
+                if parameters.respondsToSelector_("allowsDirectories"):
+                    allows_directories = bool(parameters.allowsDirectories())
+                if parameters.respondsToSelector_("allowsMultipleSelection"):
+                    allows_multiple = bool(parameters.allowsMultipleSelection())
+            panel.setCanChooseDirectories_(allows_directories)
+            panel.setAllowsMultipleSelection_(allows_multiple)
+            if panel.runModal() == NSModalResponseOK:
+                completionHandler(list(panel.URLs()))
+            else:
+                completionHandler(None)
+        except Exception as exc:
+            print(f"File panel failed: {exc}", flush=True)
+            completionHandler(None)
 
     # Handler for setting the background color based on the web page background color.
     def userContentController_didReceiveScriptMessage_(self, userContentController, message):
@@ -366,6 +546,9 @@ class AppDelegate(NSObject):
     # Logic for checking what color the logo in the status bar should be, and setting appropriate logo.
     def updateStatusItemImage(self):
         appearance = self.status_item.button().effectiveAppearance()
+        webview = getattr(self, "webview", None)
+        if webview is not None:
+            webview.setAppearance_(appearance)
         if appearance.bestMatchFromAppearancesWithNames_([NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) == NSAppearanceNameDarkAqua:
             self.status_item.button().setImage_(self.logo_white)
         else:

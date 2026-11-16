@@ -20,7 +20,10 @@ from Quartz import (
     CGEventKeyboardGetUnicodeString,
     CGEventGetFlags,
     CGEventGetIntegerValueField,
+    CGEventTapEnable,
     kCGEventKeyDown,
+    kCGEventTapDisabledByTimeout,
+    kCGEventTapDisabledByUserInput,
     kCGKeyboardEventKeycode,
 )
 from AppKit import (
@@ -203,6 +206,13 @@ def get_trigger_string(event, flags, keycode):
 # Global event listener for showing/hiding the application and setting new triggers
 def global_show_hide_listener(app):
     def listener(proxy, event_type, event, refcon):
+        # macOS disables a tap that is too slow, or after some permission
+        # changes. The tap stays dead until something enables it again.
+        if event_type in (kCGEventTapDisabledByTimeout, kCGEventTapDisabledByUserInput):
+            tap = getattr(app, "event_tap", None)
+            if tap is not None:
+                CGEventTapEnable(tap, True)
+            return event
         if event_type == kCGEventKeyDown:
             keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode)
             flags = CGEventGetFlags(event) & LAUNCHER_TRIGGER_MASK

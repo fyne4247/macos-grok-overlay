@@ -7,3 +7,4 @@
 | 0.0.15<br>March 2025 | Added DMG style application for easier installation <br> without python. |
 | 0.0.16<br>March 2025 | Fixed login via X.com, updated menu items to be <br> easier to interpret, added the ability to clear the <br> web cache in case of issues. Added stubs for later <br> support of camera and microphone if the web app <br> allows voice mode. |
 | 0.0.17<br>November 2025 | Support for macOS 26 Tahoe and voice mode (via <br> microphone permission request). |
+| 0.0.18<br>November 2026 | macOS 27 Golden Gate. Launch Agents bootstrap <br> without a quarantine block, the Safari user agent <br> tracks the running macOS release, and the overlay <br> keeps its all-Spaces behavior after wake. WebKit <br> downloads, file attachments, grok.com microphone <br> access, and outside links are handled in the app. |

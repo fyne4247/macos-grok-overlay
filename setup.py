@@ -76,10 +76,11 @@ if __name__ == "__main__":
                         'CFBundleIdentifier': f'com.github-{git_username}.macos{source_page}overlay',  # Unique identifier
                         'LSUIElement': True,  # Hide from Dock and Cmd+Tab
                         'NSMicrophoneUsageDescription': 'Microphone access is needed for voice mode features.',
+                        'NSCameraUsageDescription': 'Camera access is needed when grok.com asks to use the camera.',
                         'NSInputMonitoringUsageDescription': 'Needed to listen for your chosen keyboard trigger to show/hide the overlay.',
                         # 'NSAppTransportSecurity': {'NSAllowsArbitraryLoads': True}  # Allow HTTP and invalid HTTPS certificates for X login
                     },
-                    'includes': ['objc', 'AppKit', 'WebKit', 'Quartz', 'Foundation', 'ApplicationServices'],
+                    'includes': ['objc', 'AppKit', 'WebKit', 'Quartz', 'Foundation', 'ApplicationServices', 'AVFoundation'],
                     'excludes': ['docutils', 'setuptools', 'pkg_resources', 'importlib_resources'],
                     'packages': [package],
                     'resources': [
